@@ -1,0 +1,100 @@
+name: Renderizar episodio
+
+on:
+  push:
+    paths: ['**.zip']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+env:
+  PARTES: 10
+
+jobs:
+  preparar:
+    runs-on: ubuntu-24.04
+    outputs:
+      zip: ${{ steps.achar.outputs.zip }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: achar
+        name: Achar o zip mais novo
+        run: |
+          ZIP=""
+          while IFS= read -r f; do
+            if [ -n "$f" ] && [ -f "$f" ]; then ZIP="$f"; break; fi
+          done < <(git -c core.quotepath=false log --diff-filter=AM --name-only --pretty=format: -- '*.zip')
+          if [ -z "$ZIP" ]; then echo "::error::Nenhum arquivo .zip no repositorio"; exit 1; fi
+          echo "Episodio: $ZIP"
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+
+  renderizar:
+    needs: preparar
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      matrix:
+        parte: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Abrir o episodio
+        env:
+          ZIP: ${{ needs.preparar.outputs.zip }}
+        run: unzip -q "$ZIP" -d ep
+      - name: Instalar ferramentas
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install -q playwright==1.63.0
+          python -m playwright install --with-deps chromium
+      - name: Renderizar
+        run: |
+          TOTAL=$(jq .frames ep/config.json)
+          A=$(( TOTAL * ${{ matrix.parte }} / PARTES ))
+          B=$(( TOTAL * (${{ matrix.parte }} + 1) / PARTES ))
+          python -u ep/render.py $A $B parte${{ matrix.parte }}.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: parte${{ matrix.parte }}
+          path: parte${{ matrix.parte }}.mp4
+          retention-days: 1
+          compression-level: 0
+
+  juntar:
+    needs: [preparar, renderizar]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: partes
+          pattern: parte*
+          merge-multiple: true
+      - name: Juntar video e audio
+        env:
+          ZIP: ${{ needs.preparar.outputs.zip }}
+        run: |
+          command -v ffmpeg >/dev/null || { sudo apt-get update -qq; sudo apt-get install -y -qq ffmpeg; }
+          unzip -q "$ZIP" -d ep
+          for i in $(seq 0 $(( PARTES - 1 ))); do echo "file 'partes/parte$i.mp4'"; done > lista.txt
+          NOME=$(jq -r .nome ep/config.json)
+          AUDIO=$(jq -r .audio ep/config.json)
+          ffmpeg -v error -f concat -safe 0 -i lista.txt -i "ep/$AUDIO" -map 0:v -map 1:a -c copy -movflags +faststart "$NOME.mp4"
+          echo "VIDEO=$NOME.mp4" >> "$GITHUB_ENV"
+          ls -lh "$NOME.mp4"
+      - name: Publicar o video
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "video-$GITHUB_RUN_NUMBER" "$VIDEO" --title "${VIDEO%.mp4} ($GITHUB_RUN_NUMBER)" --notes "Video pronto. Toque no arquivo .mp4 para baixar."
+      - name: Liberar espaco
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].id'); do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"
+          done
