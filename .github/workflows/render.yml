@@ -9,28 +9,33 @@ permissions:
   contents: write
   actions: write
 
-env:
-  PARTES: 10
-
 jobs:
   preparar:
     runs-on: ubuntu-24.04
     outputs:
-      zip: ${{ steps.achar.outputs.zip }}
+      matriz: ${{ steps.plano.outputs.matriz }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - id: achar
-        name: Achar o zip mais novo
+      - id: plano
+        name: Achar os zips enviados
         run: |
-          ZIP=""
-          while IFS= read -r f; do
-            if [ -n "$f" ] && [ -f "$f" ]; then ZIP="$f"; break; fi
-          done < <(git -c core.quotepath=false log --diff-filter=AM --name-only --pretty=format: -- '*.zip')
-          if [ -z "$ZIP" ]; then echo "::error::Nenhum arquivo .zip no repositorio"; exit 1; fi
-          echo "Episodio: $ZIP"
-          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+          # todos os zips do envio mais recente (pode ser 1 longo ou varios shorts)
+          C=$(git log -1 --diff-filter=AM --pretty=format:%H -- '*.zip')
+          MATRIZ='[]'
+          while IFS= read -r ZIP; do
+            [ -n "$ZIP" ] && [ -f "$ZIP" ] || continue
+            FRAMES=$(unzip -p "$ZIP" config.json | jq .frames)
+            NOME=$(unzip -p "$ZIP" config.json | jq -r .nome)
+            N=$(( (FRAMES + 599) / 600 )); if [ $N -gt 10 ]; then N=10; fi
+            for i in $(seq 0 $(( N - 1 ))); do
+              MATRIZ=$(echo "$MATRIZ" | jq -c --arg zip "$ZIP" --arg nome "$NOME" --argjson p $i --argjson a $(( FRAMES * i / N )) --argjson b $(( FRAMES * (i + 1) / N )) '. + [{zip:$zip,nome:$nome,p:$p,a:$a,b:$b}]')
+            done
+            echo "$NOME: $FRAMES quadros em $N partes"
+          done < <(git -c core.quotepath=false diff-tree --root --no-commit-id --name-only -r --diff-filter=AM "$C" -- '*.zip')
+          if [ "$MATRIZ" = '[]' ]; then echo "::error::Nenhum arquivo .zip no repositorio"; exit 1; fi
+          echo "matriz=$MATRIZ" >> "$GITHUB_OUTPUT"
 
   renderizar:
     needs: preparar
@@ -38,12 +43,12 @@ jobs:
     timeout-minutes: 350
     strategy:
       matrix:
-        parte: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        item: ${{ fromJSON(needs.preparar.outputs.matriz) }}
     steps:
       - uses: actions/checkout@v4
       - name: Abrir o episodio
         env:
-          ZIP: ${{ needs.preparar.outputs.zip }}
+          ZIP: ${{ matrix.item.zip }}
         run: unzip -q "$ZIP" -d ep
       - name: Instalar ferramentas
         run: |
@@ -52,15 +57,13 @@ jobs:
           pip install -q playwright==1.63.0
           python -m playwright install --with-deps chromium
       - name: Renderizar
-        run: |
-          TOTAL=$(jq .frames ep/config.json)
-          A=$(( TOTAL * ${{ matrix.parte }} / PARTES ))
-          B=$(( TOTAL * (${{ matrix.parte }} + 1) / PARTES ))
-          python -u ep/render.py $A $B parte${{ matrix.parte }}.mp4
+        env:
+          NOME: ${{ matrix.item.nome }}
+        run: python -u ep/render.py ${{ matrix.item.a }} ${{ matrix.item.b }} "$NOME.parte${{ matrix.item.p }}.mp4"
       - uses: actions/upload-artifact@v4
         with:
-          name: parte${{ matrix.parte }}
-          path: parte${{ matrix.parte }}.mp4
+          name: ${{ matrix.item.nome }}-parte${{ matrix.item.p }}
+          path: '*.parte*.mp4'
           retention-days: 1
           compression-level: 0
 
@@ -72,29 +75,32 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: partes
-          pattern: parte*
           merge-multiple: true
       - name: Juntar video e audio
         env:
-          ZIP: ${{ needs.preparar.outputs.zip }}
+          MATRIZ: ${{ needs.preparar.outputs.matriz }}
         run: |
           command -v ffmpeg >/dev/null || { sudo apt-get update -qq; sudo apt-get install -y -qq ffmpeg; }
-          unzip -q "$ZIP" -d ep
-          for i in $(seq 0 $(( PARTES - 1 ))); do echo "file 'partes/parte$i.mp4'"; done > lista.txt
-          NOME=$(jq -r .nome ep/config.json)
-          AUDIO=$(jq -r .audio ep/config.json)
-          ffmpeg -v error -f concat -safe 0 -i lista.txt -i "ep/$AUDIO" -map 0:v -map 1:a -c copy -movflags +faststart "$NOME.mp4"
-          echo "VIDEO=$NOME.mp4" >> "$GITHUB_ENV"
-          ls -lh "$NOME.mp4"
-      - name: Publicar o video
+          mkdir prontos
+          echo "$MATRIZ" | jq -r '[.[] | .zip] | unique | .[]' | while IFS= read -r ZIP; do
+            rm -rf ep; unzip -q "$ZIP" -d ep
+            NOME=$(jq -r .nome ep/config.json)
+            AUDIO=$(jq -r .audio ep/config.json)
+            N=$(echo "$MATRIZ" | jq --arg zip "$ZIP" '[.[] | select(.zip == $zip)] | length')
+            for i in $(seq 0 $(( N - 1 ))); do echo "file 'partes/$NOME.parte$i.mp4'"; done > lista.txt
+            ffmpeg -nostdin -v error -f concat -safe 0 -i lista.txt -i "ep/$AUDIO" -map 0:v -map 1:a -c copy -movflags +faststart "prontos/$NOME.mp4"
+          done
+          ls -lh prontos
+      - name: Publicar os videos
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "video-$GITHUB_RUN_NUMBER" "$VIDEO" --title "${VIDEO%.mp4} ($GITHUB_RUN_NUMBER)" --notes "Video pronto. Toque no arquivo .mp4 para baixar."
+        run: gh release create "video-$GITHUB_RUN_NUMBER" prontos/*.mp4 --title "Videos ($GITHUB_RUN_NUMBER)" --notes "Prontos. Toque em cada .mp4 para baixar."
       - name: Liberar espaco
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].id'); do
+          for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '.artifacts[].id'); do
             gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"
           done
+2
